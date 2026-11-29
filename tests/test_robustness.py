@@ -162,6 +162,48 @@ def test_real_sleep_gap_still_locks(qapp) -> None:
     assert locked == [1]
 
 
+def test_running_command_is_activity_and_never_triggers_idle_lock(qapp, tmp_path: Path) -> None:
+    """Pendant une commande, l'interface tourne (pulse) : l'inactivité ne doit pas verrouiller en plein milieu."""
+    import sys as _sys
+
+    from vault.broker import ONCE, Broker
+
+    locked: list[int] = []
+    locker = AutoLocker(lambda: locked.append(1))
+    server = BrokerServer()
+    server.busy.connect(locker.reset)
+    locker._last_activity = time.time() - 10_000  # utilisateur absent depuis longtemps
+    store = VaultStore.create(tmp_path / "v.enc", "bon-mot-de-passe")
+    store.set("KEY", "valeur")
+    project = tmp_path / "p"
+    project.mkdir()
+    store.set_project(str(project), ["KEY"])
+    ticks: list[int] = []
+
+    def pulse() -> None:
+        server.pulse()
+        locker._tick()  # le minuteur d'inactivité tourne pendant la commande
+        ticks.append(1)
+
+    broker = Broker(store, lambda s: ONCE, tmp_path / "a.jsonl", idle=pulse)
+    reply = broker.handle(
+        {"action": "exec", "project": str(project), "mapping": {"K": "KEY"},
+         "argv": [_sys.executable, "-c", "import time;time.sleep(0.4)"]}
+    )
+    assert reply["ok"] is True, reply
+    assert ticks, "le minuteur a bien tourné pendant la commande"
+    assert locked == []
+
+
+def test_without_busy_signal_the_same_situation_would_lock(qapp) -> None:
+    """Témoin : sans le signal busy, cette inactivité verrouille bien (le test précédent prouve donc quelque chose)."""
+    locked: list[int] = []
+    locker = AutoLocker(lambda: locked.append(1))
+    locker._last_activity = time.time() - 10_000
+    locker._tick()
+    assert locked == [1]
+
+
 @pytest.fixture
 def window(qapp, tmp_path: Path, monkeypatch):
     monkeypatch.setenv("VAULT_HOME", str(tmp_path))

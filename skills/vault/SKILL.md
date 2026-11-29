@@ -139,8 +139,20 @@ vault gui
   l'application ») alors que la commande continuait ; mets Vault à jour plutôt que de réessayer en boucle.
 - **Les valeurs sont masquées.** Toute valeur qui sort dans la sortie devient `***`. Ne la décode pas, ne la
   reconstitue pas.
-- **Code de sortie.** `1` signifie une erreur de Vault (application fermée, refus, entrée inconnue, projet non
-  enregistré, fichier de références invalide). Sinon le code est celui de la commande lancée.
+- **Codes de sortie** (depuis 0.2.6 ; avant, toute erreur de Vault donnait `1`). Si la commande a été lancée, c'est
+  son propre code. Sinon, une ligne `Erreur : …` sur la sortie d'erreur, et :
+  - `1` : erreur de Vault (entrée inconnue, projet non enregistré, fichier de références invalide…) ;
+  - `2` : application fermée ou coffre verrouillé : dis à l'utilisateur d'ouvrir ou de déverrouiller Vault ;
+  - `3` : refusé par l'utilisateur, ou fenêtre d'accord expirée : ne réessaie pas en boucle ;
+  - `4` : l'application n'a pas répondu à temps ;
+  - `5` : la commande a dépassé 300 s et a été arrêtée ;
+  - `6` : programme introuvable (chemin, ou syntaxe de shell).
+  Avec un tube (`vault exec … | tail`), le shell rend le code du dernier programme : utilise `set -o pipefail`.
+- **Diagnostiquer seul** : `vault status` (application ouverte, coffre déverrouillé, mode confiance et temps
+  restant ; code `0` si utilisable, `2` sinon) et `vault log --last 20` (dernières demandes : heure, action,
+  décision, issue ; jamais de valeurs). Lance-les avant de conclure qu'une demande « ne passe pas ».
+- **Worktrees Git** : depuis un worktree hors du dossier du projet, Vault rattache la demande au projet du dépôt
+  principal, avec ses droits et jamais plus. La commande tourne dans le worktree, et `export-env` y écrit.
 - **Noms** : lettres, chiffres et `_`, sans chiffre en premier, 64 caractères maximum.
 
 ## Limites à respecter
@@ -153,6 +165,9 @@ vault gui
 
 ## Procédure type
 
-1. Vérifie qu'un fichier `.env.vault` existe dans le projet. Sinon, demande à l'utilisateur de le créer avec des références.
-2. Lance `vault exec -- commande` depuis le dossier du projet.
-3. Lis seulement la sortie de la commande, jamais une valeur. Si une erreur de Vault apparaît, traduis-la pour l'utilisateur.
+1. `vault status` : si le code n'est pas `0`, dis à l'utilisateur d'ouvrir ou de déverrouiller Vault, et arrête-toi.
+2. Vérifie qu'un fichier `.env.vault` existe dans le projet. Sinon, crée-le avec des références `VARIABLE=vault:NOM`.
+3. Lance `vault exec -- commande` depuis le dossier du projet (ou un de ses worktrees). Écris des commandes non
+   interactives, qui finissent en moins de 300 s.
+4. Lis seulement la sortie de la commande, jamais une valeur. En cas d'erreur, lis le code de sortie, puis
+   `vault log --last 10`, et explique la cause à l'utilisateur.

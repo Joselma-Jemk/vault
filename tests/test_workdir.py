@@ -124,5 +124,25 @@ def test_cli_writes_utf8_into_a_pipe(tmp_path) -> None:
     env.update({"LOGNAME": "vault-absent-test", "USERNAME": "vault-absent-test", "PYTHONUTF8": "0"})
     code = "import sys;from vault.cli import main;sys.exit(main(['list']))"
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, env=env, timeout=60)
-    assert done.returncode == 1
+    assert done.returncode == 2  # application fermée
     assert "verrouillé" in done.stderr.decode("utf-8")
+
+
+def test_command_never_inherits_an_open_stdin(store, project, tmp_path, monkeypatch) -> None:
+    """Le lanceur a une entrée qui ne se ferme jamais (comme une application ou un agent) : la commande ne doit
+    pas rester bloquée dessus. Sans DEVNULL, elle attendrait jusqu'au délai maximal."""
+    from vault import broker as broker_module
+
+    monkeypatch.setattr(broker_module, "RUN_TIMEOUT_SECONDS", 8)
+    read_end, write_end = os.pipe()
+    saved = os.dup(0)
+    try:
+        os.dup2(read_end, 0)  # l'entrée standard devient un tube ouvert, jamais fermé
+        code = "import sys;print(repr(sys.stdin.read()))"
+        reply = make(store, tmp_path).handle(exec_request(project, [sys.executable, "-c", code]))
+    finally:
+        os.dup2(saved, 0)
+        for fd in (saved, read_end, write_end):
+            os.close(fd)
+    assert reply["ok"] is True, reply
+    assert reply["stdout"].strip() == "''"

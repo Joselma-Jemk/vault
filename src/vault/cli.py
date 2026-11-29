@@ -8,15 +8,36 @@ import re
 import sys
 from collections.abc import Sequence
 
+from vault import __version__
 from vault.ipc import ServerUnavailable, send_request
+
+# Codes de sortie de Vault. Si la commande a été lancée, c'est son propre code qui est renvoyé.
+EXIT_ERROR = 1  # erreur de Vault : entrée inconnue, projet non enregistré, fichier de références invalide…
+EXIT_UNAVAILABLE = 2  # application fermée, ou coffre verrouillé
+EXIT_REFUSED = 3  # refusé par l'utilisateur (ou délai de la fenêtre d'accord écoulé)
+EXIT_NO_REPLY = 4  # l'application n'a pas répondu à temps
+EXIT_TIMEOUT = 5  # la commande a dépassé sa durée maximale et a été arrêtée
+EXIT_LAUNCH = 6  # la commande n'a pas pu être lancée (programme introuvable)
+REASON_CODES = {
+    "locked": EXIT_UNAVAILABLE,
+    "refused": EXIT_REFUSED,
+    "timeout": EXIT_TIMEOUT,
+    "launch": EXIT_LAUNCH,
+}
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="vault", description="Coffre de secrets (sans affichage des valeurs)")
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
+    parser.add_argument("--version", action="version", version=f"vault {__version__}")
     sub.add_parser("list", help="Liste les noms et les dates (jamais les valeurs)")
     sub.add_parser("gui", help="Ouvre l'interface graphique du coffre")
+    sub.add_parser(
+        "status", help="Application ouverte ? Coffre déverrouillé ? Mode confiance actif ? (code 0 si utilisable)"
+    )
+    log = sub.add_parser("log", help="Dernières demandes du journal : heure, action, issue. Jamais de valeurs")
+    log.add_argument("--last", type=int, default=20, help="Nombre de lignes (défaut : 20, maximum : 500)")
 
     decl = sub.add_parser(
         "declare",
@@ -114,6 +135,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return gui_main()
         if args.subcommand == "list":
             return _list()
+        if args.subcommand == "status":
+            return _status()
+        if args.subcommand == "log":
+            return _log(args.last)
         if args.subcommand == "declare":
             return _declare(args.names)
         if args.subcommand == "project-add":
@@ -127,7 +152,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run(args.name, args.env_var, args.argv)
     except ServerUnavailable as exc:
         print(f"Erreur : {exc}", file=sys.stderr)
-        return 1
+        return EXIT_NO_REPLY if exc.kind == "no_reply" else EXIT_UNAVAILABLE
 
 
 def _request(payload: dict) -> dict:
@@ -254,7 +279,50 @@ def _emit(reply: dict) -> int:
 
 def _fail(reply: dict) -> int:
     print(f"Erreur : {reply.get('error', 'échec')}", file=sys.stderr)
-    return 1
+    return REASON_CODES.get(str(reply.get("reason")), EXIT_ERROR)
+
+
+def _status() -> int:
+    """État de l'application, sans rien demander à l'utilisateur et sans valeur."""
+    try:
+        reply = _request({"action": "status"})
+    except ServerUnavailable:
+        print("Application : fermée (lance Vault depuis le menu Démarrer)")
+        return EXIT_UNAVAILABLE
+    if not reply.get("ok"):
+        print("Application : ouverte")
+        print("Coffre : verrouillé (déverrouille-le dans Vault)")
+        return EXIT_UNAVAILABLE
+    data = reply["data"]
+    print("Application : ouverte")
+    print("Coffre : déverrouillé")
+    print(f"Version de l'application : {data.get('version', '?')} (CLI : {__version__})")
+    seconds = int(data.get("trust_seconds") or 0)
+    if seconds > 0:
+        print(f"Mode confiance : actif, encore {seconds // 60} min {seconds % 60:02d} s")
+    else:
+        print("Mode confiance : inactif (chaque demande ouvre une fenêtre d'accord)")
+    return 0
+
+
+def _log(last: int) -> int:
+    """Journal local, lu directement : utile même quand l'application est fermée. Il ne contient aucune valeur."""
+    from vault import audit
+    from vault.paths import audit_file
+
+    rows = audit.read_recent(audit_file(), max(1, min(last, 500)))
+    if not rows:
+        print("Journal vide.")
+        return 0
+    for row in reversed(rows):  # du plus ancien au plus récent, comme un journal
+        target = str(row.get("target", ""))
+        if len(target) > 90:
+            target = target[:87] + "..."
+        print(
+            f"{row.get('ts', '?')}  {row.get('action', '?'):<12} {row.get('decision', '?'):<22} "
+            f"{row.get('result', '?'):<20} {row.get('name', '')}  {target}"
+        )
+    return 0
 
 
 if __name__ == "__main__":

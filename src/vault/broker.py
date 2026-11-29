@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from vault import audit
+from vault import __version__, audit
 from vault.store import VaultError, VaultStore, normalize_dir, validate_name
 
 # Réponses possibles de l'approbation.
@@ -76,6 +76,11 @@ class Broker:
         try:
             if action == "list":
                 return {"ok": True, "data": self._store.list_metadata()}
+            if action == "status":
+                return {
+                    "ok": True,
+                    "data": {"unlocked": True, "trust_seconds": int(self.trust_remaining()), "version": __version__},
+                }
             if action == "gh_secret":
                 return self._gh_secret(request)
             if action == "run":
@@ -145,12 +150,35 @@ class Broker:
         summary = f"Enregistrer le dossier « {shown} » comme projet\nEntrées autorisées : {listed}"
         label = self._decide(summary, action="project_add", name=",".join(sorted(names)), target=shown)
         if label is None:
-            return _error(REFUSED_MESSAGE)
+            return _error(REFUSED_MESSAGE, "refused")
 
         merged = sorted(set(names) | self._existing_entries(path))
         self._store.set_project(path, merged)
         self._audit("project_add", ",".join(sorted(names)), shown, label, "ok")
         return {"ok": True, "data": {"project": path, "entries": merged}}
+
+    def _resolve(self, directory: str) -> tuple[str, str, str]:
+        """(projet enregistré, racine où écrire, mention affichée dans la demande).
+
+        Un worktree Git hors du dossier du projet est rattaché au projet de son dépôt principal : mêmes droits,
+        jamais plus. La racine reste celle du worktree, pour que les fichiers écrits y restent.
+        """
+        try:
+            project = self._store.resolve_project(directory)
+            return project, project, ""
+        except VaultError:
+            located = _git_worktree(directory)
+            if located is None:
+                raise
+            main_root, top = located
+            try:
+                project = self._store.resolve_project(main_root)
+            except VaultError:
+                raise VaultError(
+                    "Aucun projet enregistré pour ce dossier ni pour son dépôt Git : "
+                    "demande à l'utilisateur de l'ajouter dans Vault"
+                ) from None
+            return project, top, f"\nvia le worktree « {_printable(top)} »"
 
     def _existing_entries(self, path: str) -> set[str]:
         for row in self._store.list_projects():
@@ -166,7 +194,7 @@ class Broker:
         directory = request.get("project")
         if not isinstance(directory, str) or not directory:
             raise VaultError("Dossier du projet manquant")
-        project = self._store.resolve_project(directory)
+        project, root, via = self._resolve(directory)
         allowed = self._store.effective_entries(project)
 
         raw = request.get("mapping")
@@ -181,7 +209,7 @@ class Broker:
                 raise VaultError(f"« {name} » n'est pas autorisée pour le projet {project}")
             self._require_value(name)
 
-        target = _checked_target(project, directory, request.get("file", ".env"))
+        target = _checked_target(root, directory, request.get("file", ".env"))
         overwrite = request.get("overwrite") is True
         if os.path.lexists(target) and not overwrite:
             raise VaultError(f"{target} existe déjà : ajoute --overwrite pour le remplacer")
@@ -189,14 +217,14 @@ class Broker:
         shown = _printable(target)
         bindings = ", ".join(f"{var} ← {name}" for var, name in sorted(mapping.items()))
         summary = (
-            f"Projet « {_printable(project)} »\n"
+            f"Projet « {_printable(project)} »{via}\n"
             f"Écrire {len(mapping)} secret(s) EN CLAIR dans « {shown} »\n"
             f"Variables : {bindings}"
         )
         names = sorted(set(mapping.values()))
         label = self._decide(summary, action="export_env", name=",".join(names), target=shown)
         if label is None:
-            return _error(REFUSED_MESSAGE)
+            return _error(REFUSED_MESSAGE, "refused")
 
         content = "".join(
             f"{var}={_dotenv_value(self._store.get_value(name))}\n" for var, name in sorted(mapping.items())
@@ -209,7 +237,7 @@ class Broker:
         self._mark_used(names)
         self._audit("export_env", ",".join(names), shown, label, "ok")
         data: dict[str, Any] = {"file": target, "count": len(mapping), "variables": sorted(mapping)}
-        warning = _gitignore_warning(project, target)
+        warning = _gitignore_warning(root, target)
         if warning:
             data["warning"] = warning
         return {"ok": True, "data": data}
@@ -227,7 +255,7 @@ class Broker:
         summary = f"Poser le secret GitHub « {name} » sur le dépôt {repo}"
         label = self._decide(summary, action="gh_secret", name=name, target=repo)
         if label is None:
-            return _error(REFUSED_MESSAGE)
+            return _error(REFUSED_MESSAGE, "refused")
 
         return self._execute(
             [gh, "secret", "set", name, "--repo", repo],
@@ -259,7 +287,7 @@ class Broker:
             summary, action="run", name=name, target=shown, grant_key=json.dumps(argv, ensure_ascii=True)
         )
         if label is None:
-            return _error(REFUSED_MESSAGE)
+            return _error(REFUSED_MESSAGE, "refused")
 
         return self._execute(
             argv,
@@ -281,8 +309,8 @@ class Broker:
         mapping = _checked_mapping(request.get("mapping"))
         argv = _checked_argv(request.get("argv"))
 
-        # Le projet est celui du dossier courant, ou du plus proche parent enregistré.
-        project = self._store.resolve_project(directory)
+        # Le projet est celui du dossier courant, du plus proche parent enregistré, ou du dépôt d'un worktree Git.
+        project, _root, via = self._resolve(directory)
         allowed = self._store.effective_entries(project)
         for name in mapping.values():
             if name not in allowed:
@@ -294,7 +322,7 @@ class Broker:
             raise VaultError(f"Commande trop longue (plus de {MAX_COMMAND_LENGTH} caractères)")
         shown = _printable(command_line)
         bindings = ", ".join(f"{var} ← {name}" for var, name in sorted(mapping.items()))
-        summary = f"Projet « {_printable(project)} »\nLancer « {shown} »\nSecrets : {bindings}"
+        summary = f"Projet « {_printable(project)} »{via}\nLancer « {shown} »\nSecrets : {bindings}"
         names = sorted(set(mapping.values()))
         grant_key = json.dumps({"p": project, "m": sorted(mapping.items()), "a": argv}, ensure_ascii=True)
         label = self._decide(
@@ -305,7 +333,7 @@ class Broker:
             grant_key=grant_key,
         )
         if label is None:
-            return _error(REFUSED_MESSAGE)
+            return _error(REFUSED_MESSAGE, "refused")
 
         values = {var: self._store.get_value(name) for var, name in mapping.items()}
         return self._execute(
@@ -370,18 +398,20 @@ class Broker:
             self._audit(action, ",".join(names), target, label, "délai dépassé")
             return _error(
                 f"Délai dépassé ({RUN_TIMEOUT_SECONDS} s), commande arrêtée. "
-                "Elle attendait peut-être une saisie ou un serveur qui ne répond pas"
+                "Elle attendait peut-être une saisie ou un serveur qui ne répond pas",
+                "timeout",
             )
         except FileNotFoundError:
             self._audit(action, ",".join(names), target, label, "lancement impossible")
             return _error(
                 f"Impossible de lancer la commande : programme introuvable ({_printable(argv[0])}). "
                 f"Un chemin relatif part du dossier {_printable(cwd or os.getcwd())}. La commande est lancée "
-                "directement, sans shell : pas de « cd », « export », « && » ni de variables « A=1 » en tête"
+                "directement, sans shell : pas de « cd », « export », « && » ni de variables « A=1 » en tête",
+                "launch",
             )
         except OSError as exc:
             self._audit(action, ",".join(names), target, label, "lancement impossible")
-            return _error(f"Impossible de lancer la commande : {_mask_all(str(exc), values)}")
+            return _error(f"Impossible de lancer la commande : {_mask_all(str(exc), values)}", "launch")
 
         self._mark_used(names)
         result = "ok" if completed.returncode == 0 else f"code {completed.returncode}"
@@ -531,8 +561,9 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
-def _error(message: str) -> dict[str, Any]:
-    return {"ok": False, "error": message}
+def _error(message: str, reason: str = "error") -> dict[str, Any]:
+    """Réponse d'échec. `reason` permet à la CLI de choisir un code de sortie : refused, timeout, launch, error."""
+    return {"ok": False, "error": message, "reason": reason}
 
 
 def _base_env() -> dict[str, str]:
@@ -548,6 +579,30 @@ def _mask_all(text: str | None, secrets: list[str]) -> str:
         for needle in {secret, base64.b64encode(secret.encode("utf-8")).decode("ascii")}:
             text = text.replace(needle, MASK)
     return text
+
+
+def _git_worktree(directory: str) -> tuple[str, str] | None:
+    """(dossier principal du dépôt, racine du worktree) si `directory` est dans un worktree Git, sinon None."""
+    git = shutil.which("git")
+    if git is None or not os.path.isdir(directory):
+        return None
+    kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 10, "stdin": subprocess.DEVNULL}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    try:
+        done = subprocess.run(
+            [git, "-C", directory, "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"],
+            **kwargs,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    lines = done.stdout.strip().splitlines()
+    if done.returncode != 0 or len(lines) != 2:
+        return None
+    common, top = (os.path.normpath(line) for line in lines)
+    if os.path.basename(common).lower() != ".git":
+        return None  # dépôt nu ou disposition inhabituelle : pas de rattachement
+    return os.path.dirname(common), top
 
 
 def _optional_dir(value: Any) -> str | None:

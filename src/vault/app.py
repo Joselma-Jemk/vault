@@ -977,7 +977,7 @@ def attach(server: BrokerServer, store: VaultStore, window: QWidget) -> None:
         store,
         approve=lambda summary: _approve_with_notice(window, summary),
         audit_path=audit_file(),
-        idle=QApplication.processEvents,  # la fenêtre reste réactive pendant qu'une commande tourne
+        idle=server.pulse,  # fenêtre réactive pendant une commande, sans verrouillage automatique en plein milieu
     )
     server.set_broker(broker)
 
@@ -1017,6 +1017,7 @@ def main() -> int:
     attach(server, store, window)
     locker = AutoLocker(window.lock, window)
     server.handled.connect(locker.reset)
+    server.busy.connect(locker.reset)
     app.installEventFilter(locker)
     session_filter = SessionLockFilter(lambda: QTimer.singleShot(0, window.lock))
     app.installNativeEventFilter(session_filter)

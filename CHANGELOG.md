@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.5
+## 0.2.6
 
 - Correctif : `vault exec` et `vault run` lançaient la commande dans le dossier de l'application, pas dans celui
   du projet. Un chemin relatif (`.venv/Scripts/python.exe`, `script.py`) échouait en « lancement impossible ».
@@ -11,6 +11,12 @@
 - Une commande qui attend une saisie reçoit une fin de fichier au lieu de rester bloquée jusqu'au délai.
 - Message clair quand le programme est introuvable (lancement sans shell : pas de `cd`, `&&`, `A=1 commande`).
 - Sortie de la CLI en UTF-8 dans un tube (Git Bash, agents) : les accents n'arrivent plus abîmés.
+- `vault status` : application ouverte ? coffre déverrouillé ? mode confiance actif, et pour combien de temps ? Sans demande ni valeur.
+- `vault log --last N` : dernières demandes du journal (heure, action, décision, issue), sans valeurs.
+- Codes de sortie distincts : 1 erreur de Vault, 2 application fermée ou verrouillée, 3 refusé, 4 sans réponse, 5 commande arrêtée après 300 s, 6 programme introuvable. Le code de la commande lancée est inchangé.
+- Worktrees Git : depuis un worktree hors du dossier du projet, la demande est rattachée au projet du dépôt principal (mêmes droits, jamais plus) ; la fenêtre d'accord l'indique.
+- `vault --version`.
+- (0.2.5 n'a pas été publiée : ses correctifs sont inclus ici.)
 
 ## 0.2.4
 

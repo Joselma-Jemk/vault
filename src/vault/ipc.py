@@ -27,12 +27,18 @@ CLIENT_REPLY_MS = (APPROVAL_SECONDS + RUN_TIMEOUT_SECONDS + 30) * 1000
 
 
 class ServerUnavailable(Exception):
-    """L'appli n'écoute pas : elle n'est pas ouverte, ou le coffre est verrouillé."""
+    """L'appli n'écoute pas (kind="closed") ou n'a pas répondu à temps (kind="no_reply")."""
+
+    def __init__(self, message: str, kind: str = "closed") -> None:
+        super().__init__(message)
+        self.kind = kind
 
 
 class BrokerServer(QObject):
     # Émis après chaque demande traitée : une commande longue ne doit pas passer pour une mise en veille.
     handled = Signal()
+    # Émis en boucle pendant qu'une commande tourne : compte comme une activité (pas de verrouillage automatique).
+    busy = Signal()
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -53,6 +59,11 @@ class BrokerServer(QObject):
     def stop(self) -> None:
         self._broker = None
         self._server.close()
+
+    def pulse(self) -> None:
+        """Appelé par le courtier pendant une commande : l'interface vit, et l'inactivité ne la verrouille pas."""
+        self.busy.emit()
+        QCoreApplication.processEvents()
 
     @property
     def broker(self) -> Broker | None:
@@ -80,7 +91,7 @@ class BrokerServer(QObject):
 
     def _respond(self, raw: bytes) -> dict[str, Any]:
         if self._broker is None:
-            return {"ok": False, "error": "Coffre verrouillé : ouvre l'application et déverrouille-le"}
+            return {"ok": False, "error": "Coffre verrouillé : ouvre l'application et déverrouille-le", "reason": "locked"}
         if len(raw) > MAX_MESSAGE_BYTES or b"\n" not in raw:
             return {"ok": False, "error": "Requête invalide ou incomplète"}
         try:
@@ -137,6 +148,7 @@ def send_request(request: dict[str, Any]) -> dict[str, Any]:
 
     if b"\n" not in data:
         raise ServerUnavailable(
-            f"Pas de réponse de l'application après {CLIENT_REPLY_MS // 1000} s (fermée, ou commande bloquée)"
+            f"Pas de réponse de l'application après {CLIENT_REPLY_MS // 1000} s (fermée, ou commande bloquée)",
+            "no_reply",
         )
     return json.loads(bytes(data).split(b"\n", 1)[0].decode("utf-8"))
