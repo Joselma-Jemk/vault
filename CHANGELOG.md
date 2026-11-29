@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.5
+
+- Correctif : `vault exec` et `vault run` lançaient la commande dans le dossier de l'application, pas dans celui
+  du projet. Un chemin relatif (`.venv/Scripts/python.exe`, `script.py`) échouait en « lancement impossible ».
+  La commande tourne maintenant dans le dossier d'où la CLI est lancée.
+- Correctif : la CLI abandonnait à 130 s (« pas de réponse de l'application ») alors que la commande pouvait tourner
+  jusqu'à 300 s. Elle attend maintenant l'approbation plus la durée maximale de la commande.
+- L'interface ne se fige plus pendant qu'une commande tourne.
+- Une commande qui attend une saisie reçoit une fin de fichier au lieu de rester bloquée jusqu'au délai.
+- Message clair quand le programme est introuvable (lancement sans shell : pas de `cd`, `&&`, `A=1 commande`).
+- Sortie de la CLI en UTF-8 dans un tube (Git Bash, agents) : les accents n'arrivent plus abîmés.
+
 ## 0.2.4
 
 - `vault export-env` : écrit un fichier `.env` avec les valeurs en clair dans le dossier d'un projet enregistré (jamais ailleurs, jamais par-dessus un fichier existant sans `--overwrite`), avec renommage `VARIABLE=NOM` et avertissement si `.gitignore` ne l'ignore pas.

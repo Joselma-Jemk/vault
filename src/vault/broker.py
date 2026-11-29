@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -55,11 +56,14 @@ class Broker:
         approve: ApproveFn,
         audit_path: Path,
         clock: Callable[[], float] = time.monotonic,
+        idle: Callable[[], None] | None = None,
     ) -> None:
         self._store = store
         self._approve = approve
         self._audit_path = audit_path
         self._clock = clock
+        # Appelé en boucle pendant qu'une commande tourne : l'interface traite ses événements et ne se fige pas.
+        self._idle = idle
         self._grants: dict[tuple[str, str, str], float] = {}
         self._trust_until = 0.0
         self._refusals = 0
@@ -266,6 +270,7 @@ class Broker:
             names=[name],
             target=shown,
             label=label,
+            cwd=_optional_dir(request.get("cwd")),
         )
 
     def _exec(self, request: dict[str, Any]) -> dict[str, Any]:
@@ -312,6 +317,7 @@ class Broker:
             names=names,
             target=shown,
             label=label,
+            cwd=_optional_dir(directory),
         )
 
     # --- exécution ---------------------------------------------------------------
@@ -327,10 +333,15 @@ class Broker:
         names: list[str],
         target: str,
         label: str,
+        cwd: str | None = None,
     ) -> dict[str, Any]:
-        """Lance la commande. Ne lève jamais : toute panne devient une réponse d'erreur pour la CLI."""
+        """Lance la commande. Ne lève jamais : toute panne devient une réponse d'erreur pour la CLI.
+
+        La commande tourne dans `cwd` (le dossier d'où la CLI a été lancée), comme dans un terminal.
+        """
+        if cwd is not None:
+            argv = [_resolve_program(argv[0], cwd), *argv[1:]]
         kwargs: dict[str, Any] = {
-            "input": stdin,
             "capture_output": True,
             "text": True,
             "encoding": "utf-8",
@@ -338,6 +349,14 @@ class Broker:
             "timeout": RUN_TIMEOUT_SECONDS,
             "check": False,
         }
+        if stdin is None:
+            # Pas de clavier derrière l'application : une commande qui attend une saisie reçoit une fin de fichier
+            # au lieu de rester bloquée jusqu'au délai maximal.
+            kwargs["stdin"] = subprocess.DEVNULL
+        else:
+            kwargs["input"] = stdin
+        if cwd is not None:
+            kwargs["cwd"] = cwd
         if env is not None:
             kwargs["env"] = env
         if sys.platform == "win32":
@@ -345,11 +364,21 @@ class Broker:
             # au premier plan, pour chaque commande lancée. La sortie est de toute façon capturée.
             kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         try:
-            completed = subprocess.run(argv, **kwargs)
+            completed = self._run_waiting(argv, kwargs)
         except subprocess.TimeoutExpired:
             self._mark_used(names)  # les valeurs ont bien été transmises à la commande
             self._audit(action, ",".join(names), target, label, "délai dépassé")
-            return _error(f"Délai dépassé ({RUN_TIMEOUT_SECONDS} s), commande arrêtée")
+            return _error(
+                f"Délai dépassé ({RUN_TIMEOUT_SECONDS} s), commande arrêtée. "
+                "Elle attendait peut-être une saisie ou un serveur qui ne répond pas"
+            )
+        except FileNotFoundError:
+            self._audit(action, ",".join(names), target, label, "lancement impossible")
+            return _error(
+                f"Impossible de lancer la commande : programme introuvable ({_printable(argv[0])}). "
+                f"Un chemin relatif part du dossier {_printable(cwd or os.getcwd())}. La commande est lancée "
+                "directement, sans shell : pas de « cd », « export », « && » ni de variables « A=1 » en tête"
+            )
         except OSError as exc:
             self._audit(action, ",".join(names), target, label, "lancement impossible")
             return _error(f"Impossible de lancer la commande : {_mask_all(str(exc), values)}")
@@ -363,6 +392,30 @@ class Broker:
             "stderr": _mask_all(completed.stderr, values),
             "returncode": completed.returncode,
         }
+
+    def _run_waiting(self, argv: list[str], kwargs: dict[str, Any]) -> subprocess.CompletedProcess:
+        """subprocess.run, en laissant l'interface vivre pendant l'attente si `idle` est fourni.
+
+        La commande tourne dans un fil à part ; le coffre, lui, n'est touché que par le fil principal.
+        """
+        if self._idle is None:
+            return subprocess.run(argv, **kwargs)
+        outcome: dict[str, Any] = {}
+
+        def target() -> None:
+            try:
+                outcome["value"] = subprocess.run(argv, **kwargs)
+            except BaseException as exc:  # noqa: BLE001 - relancée telle quelle dans le fil principal
+                outcome["error"] = exc
+
+        worker = threading.Thread(target=target, name="vault-command", daemon=True)
+        worker.start()
+        while worker.is_alive():
+            self._idle()
+            worker.join(0.05)
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["value"]
 
     # --- outils internes -------------------------------------------------------
 
@@ -495,6 +548,25 @@ def _mask_all(text: str | None, secrets: list[str]) -> str:
         for needle in {secret, base64.b64encode(secret.encode("utf-8")).decode("ascii")}:
             text = text.replace(needle, MASK)
     return text
+
+
+def _optional_dir(value: Any) -> str | None:
+    """Dossier de travail demandé par la CLI : absent, ou un dossier existant."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value or not os.path.isdir(value):
+        raise VaultError(f"Dossier de travail introuvable : {value!r}")
+    return os.path.abspath(value)
+
+
+def _resolve_program(program: str, cwd: str) -> str:
+    """Un programme donné par un chemin relatif (`.venv/Scripts/python.exe`) part du dossier de travail.
+
+    Windows le chercherait sinon dans le dossier de l'application. Un simple nom (`python`) reste cherché dans le PATH.
+    """
+    if os.path.isabs(program) or not any(sep in program for sep in ("/", "\\")):
+        return program
+    return os.path.normpath(os.path.join(cwd, program))
 
 
 def _refuse_too_broad(path: str) -> None:

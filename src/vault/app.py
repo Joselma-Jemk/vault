@@ -973,7 +973,12 @@ def _action(parent: QWidget, text: str, slot) -> QAction:
 
 def attach(server: BrokerServer, store: VaultStore, window: QWidget) -> None:
     """Branche le courtier sur le canal local, avec l'approbation affichée dans cette fenêtre."""
-    broker = Broker(store, approve=lambda summary: _approve_with_notice(window, summary), audit_path=audit_file())
+    broker = Broker(
+        store,
+        approve=lambda summary: _approve_with_notice(window, summary),
+        audit_path=audit_file(),
+        idle=QApplication.processEvents,  # la fenêtre reste réactive pendant qu'une commande tourne
+    )
     server.set_broker(broker)
 
 

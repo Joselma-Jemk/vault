@@ -130,6 +130,13 @@ vault gui
 - **Chaque utilisation demande l'accord de l'utilisateur**, sauf en mode confiance. Une fenêtre affiche le projet, la commande exacte et la
   liste « variable ← entrée » (sans valeurs). Si elle est refusée, la réponse est « Refusé par l'utilisateur » :
   n'insiste pas et ne réessaie pas en boucle. Après 5 refus d'affilée, Vault cesse d'afficher les demandes pendant 2 minutes.
+- **La commande tourne dans le dossier courant**, sans shell : un chemin relatif (`.venv/Scripts/python.exe`,
+  `script.py`) part de ce dossier, mais `cd`, `export`, `&&`, les tubes et les préfixes `A=1 commande` ne marchent
+  pas. Le `.env.vault` n'accepte que des références : pour une variable non secrète, lance un petit script qui la
+  définit, ou passe-la en argument.
+- **Durée maximale : 300 s.** Au-delà, Vault arrête la commande. Une commande qui attend une saisie reçoit une fin de
+  fichier : écris des tests non interactifs. Vault 0.2.4 et avant : la CLI abandonnait à 130 s (« pas de réponse de
+  l'application ») alors que la commande continuait ; mets Vault à jour plutôt que de réessayer en boucle.
 - **Les valeurs sont masquées.** Toute valeur qui sort dans la sortie devient `***`. Ne la décode pas, ne la
   reconstitue pas.
 - **Code de sortie.** `1` signifie une erreur de Vault (application fermée, refus, entrée inconnue, projet non

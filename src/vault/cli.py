@@ -87,7 +87,24 @@ def parse_references(text: str) -> dict[str, str]:
     return mapping
 
 
+def _utf8_output() -> None:
+    """Sortie en UTF-8 quand elle part dans un tube ou un fichier (Git Bash, outils d'agents).
+
+    Sinon Python écrit dans la page de code Windows (cp1252) et les accents arrivent abîmés. Une vraie console
+    Windows reçoit déjà de l'Unicode : on n'y touche pas, ni si l'utilisateur a choisi PYTHONIOENCODING.
+    """
+    if os.environ.get("PYTHONIOENCODING"):
+        return
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if not stream.isatty():
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass  # flux remplacé (tests, outils) : on le laisse tel quel
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    _utf8_output()
     args = build_parser().parse_args(argv)
     try:
         if args.subcommand == "gui":
@@ -197,7 +214,7 @@ def _run(name: str, env_var: str, command: list[str]) -> int:
     if not command:
         print("Erreur : indique la commande après --", file=sys.stderr)
         return 1
-    reply = _request({"action": "run", "name": name, "env_var": env_var, "argv": command})
+    reply = _request({"action": "run", "name": name, "env_var": env_var, "argv": command, "cwd": os.getcwd()})
     code = _emit(reply)
     return code
 

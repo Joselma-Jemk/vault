@@ -15,12 +15,15 @@ from typing import Any
 from PySide6.QtCore import QCoreApplication, QObject, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
-from vault.broker import Broker
+from vault.broker import RUN_TIMEOUT_SECONDS, Broker
 from vault.paths import error_file, server_name
 
 MAX_MESSAGE_BYTES = 64 * 1024
 CLIENT_CONNECT_MS = 3_000
-CLIENT_REPLY_MS = 130_000  # l'utilisateur dispose de 60 s pour approuver, plus la commande
+APPROVAL_SECONDS = 60  # durée de la fenêtre d'accord avant refus automatique
+# La CLI attend plus longtemps que l'application : approbation, puis la commande jusqu'à son délai maximal.
+# Avant, elle abandonnait à 130 s alors que la commande pouvait encore tourner jusqu'à 300 s.
+CLIENT_REPLY_MS = (APPROVAL_SECONDS + RUN_TIMEOUT_SECONDS + 30) * 1000
 
 
 class ServerUnavailable(Exception):
@@ -133,5 +136,7 @@ def send_request(request: dict[str, Any]) -> dict[str, Any]:
     socket.disconnectFromServer()
 
     if b"\n" not in data:
-        raise ServerUnavailable("Pas de réponse de l'application (délai dépassé ou fermée)")
+        raise ServerUnavailable(
+            f"Pas de réponse de l'application après {CLIENT_REPLY_MS // 1000} s (fermée, ou commande bloquée)"
+        )
     return json.loads(bytes(data).split(b"\n", 1)[0].decode("utf-8"))
