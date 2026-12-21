@@ -151,7 +151,7 @@ def test_export_warns_when_git_does_not_ignore_it(store, project, tmp_path) -> N
     assert "warning" not in ok["data"]
 
 
-def test_trust_makes_export_silent_but_not_run(store, project, tmp_path) -> None:
+def test_trust_makes_export_and_run_silent(store, project, tmp_path) -> None:
     broker, asked = make(store, tmp_path)
     broker.enable_trust()
     reply = broker.handle({"action": "export_env", "project": str(project), "mapping": {"R2_KEY": "R2_KEY"}})
@@ -159,7 +159,7 @@ def test_trust_makes_export_silent_but_not_run(store, project, tmp_path) -> None
     assert asked == []
     run = broker.handle({"action": "run", "name": "R2_KEY", "env_var": "X", "argv": ["python", "-c", "pass"]})
     assert run["ok"] is True
-    assert len(asked) == 1, "run doit toujours demander l'approbation, même en mode confiance"
+    assert asked == [], "en mode confiance, run ne demande plus rien non plus"
 
 
 # --- ajout de projet ------------------------------------------------------------------

@@ -75,10 +75,41 @@ def build_parser() -> argparse.ArgumentParser:
 
     ex = sub.add_parser(
         "exec",
-        help="Lance une commande avec tous les secrets référencés dans un fichier (KEY=vault:NOM)",
+        help="Lance une commande avec des secrets dans son environnement : fichier de références, -s ou --all",
+        description="Secrets : un fichier de références (KEY=vault:NOM), et/ou -s NOM / -s VARIABLE=NOM, et/ou --all "
+        "(toutes les entrées renseignées du projet). Commande : après --, ou une ligne de shell avec -c.",
     )
-    ex.add_argument("--env", default=DEFAULT_ENV_FILE, help=f"Fichier de références (défaut : {DEFAULT_ENV_FILE})")
+    ex.add_argument(
+        "--env", default=None, help=f"Fichier de références (défaut : {DEFAULT_ENV_FILE} s'il existe, sinon aucun)"
+    )
+    ex.add_argument(
+        "-s", "--secret", action="append", default=[], metavar="NOM|VARIABLE=NOM",
+        help="Fournit cette entrée, sous son nom ou sous un autre nom de variable (répétable)",
+    )
+    ex.add_argument("--all", action="store_true", help="Fournit toutes les entrées renseignées du projet")
+    ex.add_argument(
+        "-c", "--command", dest="shell_command", default=None, metavar="LIGNE",
+        help="Ligne de commande avec &&, tubes, variables… (bash de Git, sinon PowerShell) au lieu de -- COMMANDE",
+    )
+    ex.add_argument("--with", dest="shell_kind", default="auto", choices=["auto", "bash", "powershell", "cmd"],
+                    help="Shell utilisé avec -c (défaut : auto)")
     ex.add_argument("argv", nargs=argparse.REMAINDER, help="Commande à lancer, après --")
+
+    st = sub.add_parser(
+        "set",
+        help="Crée une entrée ou lui donne une valeur : valeur fournie, générée au hasard, ou sortie d'un script",
+        description="La valeur n'est jamais affichée ni renvoyée. Créer une entrée ou renseigner une entrée en attente "
+        "ne demande rien ; remplacer une valeur existante demande --overwrite et la confirmation de l'utilisateur.",
+    )
+    st.add_argument("name", help="Nom de l'entrée")
+    source = st.add_mutually_exclusive_group()
+    source.add_argument("--value", default=None, help="Valeur (visible dans la ligne de commande : préfère --stdin)")
+    source.add_argument("--stdin", action="store_true", help="Lit la valeur sur l'entrée standard")
+    source.add_argument("--generate", action="store_true", help="Génère une valeur aléatoire sûre")
+    st.add_argument("--length", type=int, default=32, help="Longueur avec --generate (8 à 512, défaut : 32)")
+    st.add_argument("--overwrite", action="store_true", help="Remplace une valeur existante (confirmation demandée)")
+    # Le script (« -- commande… ») est séparé avant l'analyse : voir main(). Il est lancé sans aucun secret.
+    st.epilog = "Avec -- COMMANDE... : la sortie de ce script devient la valeur."
     return parser
 
 
@@ -126,7 +157,14 @@ def _utf8_output() -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     _utf8_output()
-    args = build_parser().parse_args(argv)
+    raw = list(sys.argv[1:] if argv is None else argv)
+    script: list[str] = []
+    if raw[:1] == ["set"] and "--" in raw:
+        # `vault set NOM --value X` : un argument « reste de la ligne » avalerait les options. On coupe au premier --.
+        cut = raw.index("--")
+        raw, script = raw[:cut], raw[cut + 1 :]
+    args = build_parser().parse_args(raw)
+    args.script = script
     try:
         if args.subcommand == "gui":
             # Qt n'est importé que pour cette commande : les autres restent instantanées.
@@ -147,8 +185,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _export_env(args.items, args.file, args.overwrite)
         if args.subcommand == "gh-secret":
             return _gh_secret(args.name, args.repo)
+        if args.subcommand == "set":
+            return _set(args)
         if args.subcommand == "exec":
-            return _exec(args.env, args.argv)
+            return _exec(args)
         return _run(args.name, args.env_var, args.argv)
     except ServerUnavailable as exc:
         print(f"Erreur : {exc}", file=sys.stderr)
@@ -244,27 +284,93 @@ def _run(name: str, env_var: str, command: list[str]) -> int:
     return code
 
 
-def _exec(env_file: str, command: list[str]) -> int:
-    if command and command[0] == "--":
-        command = command[1:]
-    if not command:
-        print("Erreur : indique la commande après --", file=sys.stderr)
+def _secret_mapping(items: list[str]) -> dict[str, str]:
+    """-s NOM ou -s VARIABLE=NOM -> {variable: nom}. Lève ValueError si une variable est demandée deux fois."""
+    mapping: dict[str, str] = {}
+    for item in items:
+        var, _, name = item.partition("=")
+        var, name = (var, name) if name else (item, item)
+        if var in mapping:
+            raise ValueError(f"la variable {var} est demandée deux fois")
+        mapping[var] = name
+    return mapping
+
+
+def _exec(args: argparse.Namespace) -> int:
+    command = args.argv[1:] if args.argv and args.argv[0] == "--" else list(args.argv)
+    shell_command = args.shell_command
+    if shell_command is None and not command:
+        print("Erreur : indique la commande après --, ou une ligne avec -c", file=sys.stderr)
         return 1
+    if shell_command is not None and command:
+        print("Erreur : -c et une commande après -- ne se combinent pas", file=sys.stderr)
+        return 1
+
+    mapping: dict[str, str] = {}
+    explicit = args.env is not None
+    env_file = args.env if explicit else DEFAULT_ENV_FILE
     try:
         with open(env_file, encoding="utf-8") as handle:
-            mapping = parse_references(handle.read())
+            mapping.update(parse_references(handle.read()))
+    except FileNotFoundError:
+        if explicit or not (args.secret or args.all):
+            print(
+                f"Erreur : fichier de références introuvable ({env_file}). "
+                "Donne les secrets avec -s NOM ou --all, ou crée ce fichier",
+                file=sys.stderr,
+            )
+            return 1
     except OSError as exc:
         print(f"Erreur : fichier de références illisible ({exc})", file=sys.stderr)
         return 1
     except ValueError as exc:
         print(f"Erreur : {env_file} : {exc}", file=sys.stderr)
         return 1
-    if not mapping:
+    try:
+        for var, name in _secret_mapping(args.secret).items():
+            if var in mapping:
+                raise ValueError(f"la variable {var} est déjà définie par {env_file}")
+            mapping[var] = name
+    except ValueError as exc:
+        print(f"Erreur : {exc}", file=sys.stderr)
+        return 1
+    if not mapping and not args.all:
         print(f"Erreur : {env_file} ne contient aucune référence", file=sys.stderr)
         return 1
+
     # Seuls les noms partent vers l'application : aucune valeur ne passe par la CLI.
-    reply = _request({"action": "exec", "project": os.getcwd(), "mapping": mapping, "argv": command})
-    return _emit(reply)
+    payload: dict = {"action": "exec", "project": os.getcwd(), "mapping": mapping, "all": bool(args.all)}
+    if shell_command is not None:
+        payload.update({"shell": shell_command, "with": args.shell_kind})
+    else:
+        payload["argv"] = command
+    return _emit(_request(payload))
+
+
+def _set(args: argparse.Namespace) -> int:
+    script = list(getattr(args, "script", []))
+    payload: dict = {"action": "set", "name": args.name, "overwrite": bool(args.overwrite)}
+    chosen = [bool(script), args.value is not None, args.stdin, args.generate]
+    if sum(chosen) != 1:
+        print(
+            "Erreur : choisis une seule source : --value, --stdin, --generate, ou -- script",
+            file=sys.stderr,
+        )
+        return 1
+    if script:
+        payload.update({"mode": "command", "argv": script, "cwd": os.getcwd()})
+    elif args.generate:
+        payload.update({"mode": "generate", "length": args.length})
+    elif args.stdin:
+        payload.update({"mode": "value", "value": sys.stdin.read().rstrip("\r\n")})
+    else:
+        payload.update({"mode": "value", "value": args.value})
+    reply = _request(payload)
+    if not reply.get("ok"):
+        return _fail(reply)
+    data = reply["data"]
+    print(f"{data['name']} : {data['result']} ({data['length']} caractères, {data['source']}). Valeur non affichée.")
+    return 0
 
 
 def _emit(reply: dict) -> int:

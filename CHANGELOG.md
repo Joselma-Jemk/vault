@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.0
+
+- Le **mode confiance** est maintenant un vrai contournement : plus aucune fenêtre d'accord, `vault run` et
+  `vault gh-secret` compris (avant, seuls `exec`, `export-env` et `project-add` étaient couverts). Seule exception :
+  remplacer la valeur d'une entrée qui en a déjà une redemande toujours l'accord.
+- Correctif : le verrouillage automatique après 5 min d'inactivité effaçait le mode confiance en cours d'heure. Il est
+  suspendu pendant le mode confiance (la mise en veille et le verrouillage manuel le coupent toujours).
+- Correctif : la liste se met à jour toute seule quand Claude crée ou remplit des entrées (avant, il fallait fermer et
+  rouvrir l'application). Bouton **Rafraîchir**, raccourci **F5**, menu Outils, et rechargement au retour sur la fenêtre.
+- `vault set NOM` : Claude crée une entrée ou lui donne une valeur (`--value`, `--stdin`, `--generate --length N`, ou
+  `-- script` dont la sortie devient la valeur). La valeur n'est jamais renvoyée ni journalisée ; seul le nom du
+  programme du script est noté. Remplacer une valeur existante exige `--overwrite` et la confirmation de l'utilisateur.
+- `vault exec` plus souple : `-s NOM` ou `-s VARIABLE=NOM` (plus besoin de `.env.vault`), `--all` (toutes les entrées
+  renseignées du projet), `-c "ligne de shell"` avec `&&`, tubes et variables (bash de Git, sinon PowerShell ;
+  `--with bash|powershell|cmd`).
+
 ## 0.2.6
 
 - Correctif : `vault exec` et `vault run` lançaient la commande dans le dossier de l'application, pas dans celui

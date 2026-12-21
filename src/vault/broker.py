@@ -10,6 +10,7 @@ import base64
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -31,8 +32,9 @@ SESSION = "temporaire"
 TEMP_GRANT_SECONDS = 600  # « autoriser 10 min » : la même commande ne redemande pas pendant ce temps
 TRUST_SECONDS = 3600  # mode confiance : 1 h, activé seulement depuis l'interface, jamais par Claude
 TRUST_LABEL = "confiance"
-# Actions couvertes par le mode confiance. `run` et `gh-secret` restent toujours soumis à approbation.
-TRUST_ACTIONS = frozenset({"exec", "export_env", "project_add"})
+# Actions couvertes par le mode confiance : toutes celles qui ouvrent une fenêtre d'accord, sauf le remplacement
+# d'une valeur existante (« set_overwrite »), qui détruit une valeur de l'utilisateur et redemande toujours.
+TRUST_ACTIONS = frozenset({"exec", "export_env", "project_add", "run", "gh_secret"})
 MAX_CONSECUTIVE_REFUSALS = 5  # après 5 refus d'affilée, les demandes sont refusées sans être affichées
 REFUSAL_COOLDOWN_SECONDS = 120
 
@@ -89,6 +91,8 @@ class Broker:
                 return self._exec(request)
             if action == "declare":
                 return self._declare(request)
+            if action == "set":
+                return self._set(request)
             if action == "project_add":
                 return self._project_add(request)
             if action == "export_env":
@@ -242,6 +246,85 @@ class Broker:
             data["warning"] = warning
         return {"ok": True, "data": data}
 
+    def _set(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Crée une entrée ou lui donne une valeur, que Claude fournit lui-même (valeur, génération ou script).
+
+        La valeur ne revient jamais dans la réponse. Créer une entrée ou renseigner une entrée « en attente » n'expose
+        aucun secret du coffre : aucune demande d'accord. Remplacer une valeur existante détruit celle de l'utilisateur :
+        il faut `overwrite` ET sa confirmation, même en mode confiance.
+        """
+        name = validate_name(str(request.get("name", "")))
+        exists = name in self._store
+        pending = exists and self._store.is_pending(name)
+        mode = request.get("mode")
+        label = "auto"
+        if exists and not pending:
+            if request.get("overwrite") is not True:
+                raise VaultError(
+                    f"« {name} » a déjà une valeur : ajoute --overwrite pour la remplacer (l'utilisateur confirmera)"
+                )
+            summary = f"REMPLACER la valeur existante de « {name} » (l'ancienne sera perdue)"
+            decided = self._decide(summary, action="set_overwrite", name=name, target="coffre")
+            if decided is None:
+                return _error(REFUSED_MESSAGE, "refused")
+            label = decided
+
+        source = ""
+        if mode == "value":
+            value = request.get("value")
+            if not isinstance(value, str):
+                raise VaultError("Valeur manquante")
+            source = "valeur fournie"
+        elif mode == "generate":
+            length = request.get("length", 32)
+            if not isinstance(length, int) or isinstance(length, bool) or not 8 <= length <= 512:
+                raise VaultError("Longueur de génération : entre 8 et 512 caractères")
+            value = secrets.token_urlsafe(length)[:length]
+            source = f"générée ({length} caractères)"
+        elif mode == "command":
+            value, source = self._value_from_command(request)
+        else:
+            raise VaultError("Indique une valeur, --generate, --stdin ou --from-command")
+
+        self._store.set(name, value)  # valide la valeur (non vide, taille maximale) puis écrit
+        result = "remplacée" if exists and not pending else ("renseignée" if pending else "créée")
+        self._audit("set", name, source, label, result)
+        return {"ok": True, "data": {"name": name, "result": result, "length": len(value), "source": source}}
+
+    def _value_from_command(self, request: dict[str, Any]) -> tuple[str, str]:
+        """Lance un script sans aucun secret et garde sa sortie comme valeur. La sortie n'est jamais renvoyée."""
+        argv = _checked_argv(request.get("argv"))
+        cwd = _optional_dir(request.get("cwd"))
+        command_line = subprocess.list2cmdline(argv)
+        if len(command_line) > MAX_COMMAND_LENGTH:
+            raise VaultError(f"Commande trop longue (plus de {MAX_COMMAND_LENGTH} caractères)")
+        if cwd is not None:
+            argv = [_resolve_program(argv[0], cwd), *argv[1:]]
+        kwargs: dict[str, Any] = {
+            "capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace",
+            "stdin": subprocess.DEVNULL, "timeout": RUN_TIMEOUT_SECONDS, "check": False,
+        }
+        if cwd is not None:
+            kwargs["cwd"] = cwd
+        if sys.platform == "win32":
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        try:
+            done = self._run_waiting(argv, kwargs)
+        except subprocess.TimeoutExpired:
+            raise VaultError(f"Le script a dépassé {RUN_TIMEOUT_SECONDS} s : valeur non enregistrée") from None
+        except FileNotFoundError:
+            raise VaultError(f"Programme introuvable : {_printable(argv[0])}") from None
+        except OSError as exc:
+            raise VaultError(f"Impossible de lancer le script : {exc.strerror or exc.__class__.__name__}") from None
+        if done.returncode != 0:
+            tail = _printable((done.stderr or "").strip()[-300:])
+            raise VaultError(f"Le script a échoué (code {done.returncode}) : valeur non enregistrée. {tail}".strip())
+        value = (done.stdout or "").rstrip("\r\n")
+        if not value:
+            raise VaultError("Le script n'a rien écrit sur sa sortie : valeur non enregistrée")
+        # Seul le nom du programme est noté : les arguments peuvent contenir des secrets (jeton dans une option).
+        return value, f"script : {_printable(Path(argv[0]).name)}"
+
     def _gh_secret(self, request: dict[str, Any]) -> dict[str, Any]:
         name = validate_name(str(request.get("name", "")))
         repo = str(request.get("repo", ""))
@@ -306,8 +389,8 @@ class Broker:
         directory = request.get("project")
         if not isinstance(directory, str) or not directory:
             raise VaultError("Dossier du projet manquant")
-        mapping = _checked_mapping(request.get("mapping"))
-        argv = _checked_argv(request.get("argv"))
+        raw_mapping = request.get("mapping")
+        mapping = _checked_mapping(raw_mapping) if raw_mapping else {}
 
         # Le projet est celui du dossier courant, du plus proche parent enregistré, ou du dépôt d'un worktree Git.
         project, _root, via = self._resolve(directory)
@@ -316,11 +399,28 @@ class Broker:
             if name not in allowed:
                 raise VaultError(f"« {name} » n'est pas autorisée pour le projet {project}")
             self._require_value(name)
+        if request.get("all") is True:
+            # Toutes les entrées autorisées dans ce projet et déjà renseignées, sous leur propre nom.
+            everything = [n for n in sorted(allowed) if n in self._store and not self._store.is_pending(n)]
+            if len(mapping) + len(everything) > MAX_MAPPINGS:
+                raise VaultError(f"Trop de secrets à fournir (plus de {MAX_MAPPINGS}) : indique-les un par un")
+            for name in everything:
+                mapping.setdefault(name, name)
+        if not mapping:
+            raise VaultError("Aucune référence de secret à résoudre")
 
-        command_line = subprocess.list2cmdline(argv)
+        shell_command = request.get("shell")
+        if shell_command is not None:
+            argv, kind = _shell_argv(shell_command, request.get("with", "auto"))
+            command_line = shell_command
+            prefix = f"[{kind}] "
+        else:
+            argv = _checked_argv(request.get("argv"))
+            command_line = subprocess.list2cmdline(argv)
+            prefix = ""
         if len(command_line) > MAX_COMMAND_LENGTH:
             raise VaultError(f"Commande trop longue (plus de {MAX_COMMAND_LENGTH} caractères)")
-        shown = _printable(command_line)
+        shown = prefix + _printable(command_line)
         bindings = ", ".join(f"{var} ← {name}" for var, name in sorted(mapping.items()))
         summary = f"Projet « {_printable(project)} »{via}\nLancer « {shown} »\nSecrets : {bindings}"
         names = sorted(set(mapping.values()))
@@ -468,8 +568,7 @@ class Broker:
         key = (action, name, grant_key if grant_key is not None else target)
         self._forget_expired_grants(now)
 
-        # Mode confiance : `exec`, l'export .env et l'ajout de projet, activé par l'utilisateur seulement.
-        # `run` et `gh-secret` restent toujours soumis à approbation.
+        # Mode confiance (activé par l'utilisateur seulement, 1 h) : aucune fenêtre d'accord pour ces actions.
         if action in TRUST_ACTIONS and now < self._trust_until:
             return TRUST_LABEL
 
@@ -603,6 +702,56 @@ def _git_worktree(directory: str) -> tuple[str, str] | None:
     if os.path.basename(common).lower() != ".git":
         return None  # dépôt nu ou disposition inhabituelle : pas de rattachement
     return os.path.dirname(common), top
+
+
+SHELL_KINDS = ("auto", "bash", "powershell", "cmd")
+
+
+def _git_bash() -> str | None:
+    """bash de Git pour Windows (jamais le bash de WSL, qui n'a pas les chemins Windows)."""
+    candidates: list[Path] = []
+    git = shutil.which("git")
+    if git:
+        root = Path(git).resolve().parent.parent
+        candidates += [root / "bin" / "bash.exe", root / "usr" / "bin" / "bash.exe"]
+    for variable in ("ProgramFiles", "ProgramFiles(x86)"):
+        base = os.environ.get(variable)
+        if base:
+            candidates.append(Path(base) / "Git" / "bin" / "bash.exe")
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        candidates.append(Path(local) / "Programs" / "Git" / "bin" / "bash.exe")
+    return next((str(c) for c in candidates if c.is_file()), None)
+
+
+def _shell_argv(command: Any, kind: Any = "auto") -> tuple[list[str], str]:
+    """(arguments, nom du shell) pour lancer une ligne de commande avec `&&`, tubes, variables… comme dans un terminal."""
+    if not isinstance(command, str) or not command.strip():
+        raise VaultError("Commande vide")
+    if kind not in SHELL_KINDS:
+        raise VaultError(f"Shell inconnu : {kind} ({', '.join(SHELL_KINDS)})")
+    if "\x00" in command:
+        raise VaultError("Commande invalide")
+    windows = sys.platform == "win32"
+    bash = (_git_bash() if windows else shutil.which("bash")) if kind in ("auto", "bash") else None
+    if kind == "bash":
+        if bash is None:
+            raise VaultError("bash est introuvable (installe Git pour Windows), ou choisis powershell ou cmd")
+        return [bash, "-c", command], "bash"
+    if kind == "auto" and bash is not None:
+        return [bash, "-c", command], "bash"
+    if kind in ("auto", "powershell") and windows:
+        exe = shutil.which("pwsh") or shutil.which("powershell")
+        if exe is None:
+            raise VaultError("PowerShell est introuvable")
+        return [exe, "-NoProfile", "-NonInteractive", "-Command", command], "powershell"
+    if kind == "cmd" and windows:
+        return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", command], "cmd"
+    if not windows and kind in ("auto", "powershell", "cmd"):
+        sh = shutil.which("sh")
+        if kind == "auto" and sh:
+            return [sh, "-c", command], "sh"
+    raise VaultError(f"Le shell « {kind} » n'est pas disponible sur ce système")
 
 
 def _optional_dir(value: Any) -> str | None:

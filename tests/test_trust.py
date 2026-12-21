@@ -90,12 +90,14 @@ def test_trust_expires_after_one_hour(store, project, tmp_path, run_stub) -> Non
     assert len(asked) == 1
 
 
-def test_trust_never_covers_run(store, project, tmp_path, run_stub) -> None:
+def test_trust_now_covers_run_too(store, project, tmp_path, run_stub) -> None:
+    """Le mode confiance est un vrai contournement : plus aucune fenêtre, `run` compris."""
     clock = Clock()
     broker, asked = make_broker(store, tmp_path, clock)
     broker.enable_trust()
-    broker.handle({"action": "run", "name": "GH_TOKEN", "env_var": "GH_TOKEN", "argv": ["gh", "api", "user"]})
-    assert len(asked) == 1
+    reply = broker.handle({"action": "run", "name": "GH_TOKEN", "env_var": "GH_TOKEN", "argv": ["gh", "api", "user"]})
+    assert reply["ok"] is True
+    assert asked == []
 
 
 def test_disable_trust_asks_again(store, project, tmp_path, run_stub) -> None:

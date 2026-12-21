@@ -358,9 +358,11 @@ class ProjectsDialog(QDialog):
 class AutoLocker(QObject):
     """Verrouille après une période d'inactivité, ou après une mise en veille."""
 
-    def __init__(self, on_lock, parent: QObject | None = None) -> None:
+    def __init__(self, on_lock, parent: QObject | None = None, idle_limit=None) -> None:
         super().__init__(parent)
         self._on_lock = on_lock
+        # Durée d'inactivité avant verrouillage, relue à chaque battement : plus longue pendant le mode confiance.
+        self._idle_limit = idle_limit or (lambda: IDLE_LOCK_SECONDS)
         self._last_activity = time.time()
         self._last_tick = time.time()
         self._timer = QTimer(self)
@@ -379,7 +381,7 @@ class AutoLocker(QObject):
 
     def _tick(self) -> None:
         now = time.time()
-        if should_lock(self._last_activity, self._last_tick, now, IDLE_LOCK_SECONDS):
+        if should_lock(self._last_activity, self._last_tick, now, self._idle_limit()):
             # Le minuteur est suspendu pendant le déverrouillage (boucle modale), puis repris.
             self._timer.stop()
             try:
@@ -418,6 +420,9 @@ class MainWindow(QMainWindow):
         self._tag_combo = QComboBox()
         self._tag_combo.addItem("Toutes les étiquettes", "")
         self._tag_combo.currentIndexChanged.connect(self._tag_changed)
+        self._refresh_button = QPushButton("Rafraîchir")
+        self._refresh_button.setToolTip("Recharge la liste (F5) : utile si Claude vient de créer ou de remplir des entrées")
+        self._refresh_button.clicked.connect(self._refresh)
 
         self._table = QTableWidget(0, 5)
         self._table.setHorizontalHeaderLabels(["Nom", "Étiquettes", "Expire", "Modifié", "Dernier usage"])
@@ -440,6 +445,8 @@ class MainWindow(QMainWindow):
             shortcut.activated.connect(slot)
         find = QShortcut(QKeySequence("Ctrl+F"), self)
         find.activated.connect(self._search.setFocus)
+        reload_shortcut = QShortcut(QKeySequence("F5"), self)
+        reload_shortcut.activated.connect(self._refresh)
 
         add = QPushButton("Ajouter")
         edit = QPushButton("Modifier la valeur")
@@ -469,6 +476,7 @@ class MainWindow(QMainWindow):
         search_row.addWidget(self._search, 1)
         search_row.addWidget(self._tag_combo)
         search_row.addWidget(self._pending_button)
+        search_row.addWidget(self._refresh_button)
         layout.addLayout(search_row)
         layout.addWidget(self._table)
         layout.addLayout(buttons)
@@ -488,6 +496,7 @@ class MainWindow(QMainWindow):
 
     def _build_menus(self) -> None:
         tools = self.menuBar().addMenu("Outils")
+        tools.addAction(_action(self, "Rafraîchir la liste (F5)", self._refresh))
         tools.addAction(_action(self, "Projets (dossiers autorisés)…", self._projects))
         tools.addAction(_action(self, "Importer un fichier .env…", self._import_env))
         tools.addAction(_action(self, "Générer une valeur aléatoire (copiée)", self._generate_value))
@@ -498,7 +507,7 @@ class MainWindow(QMainWindow):
         tools.addAction(_action(self, "Changer le mot de passe maître…", self._change_password))
         tools.addAction(_action(self, "Journal des demandes…", self._show_audit))
         tools.addSeparator()
-        self._trust = QAction("Mode confiance : 1 h sans demande (exec, export .env, projets)", self)
+        self._trust = QAction("Mode confiance : 1 h sans aucune fenêtre d'accord", self)
         self._trust.setCheckable(True)
         self._trust.toggled.connect(self._toggle_trust)
         tools.addAction(self._trust)
@@ -551,7 +560,8 @@ class MainWindow(QMainWindow):
 
     # --- liste -------------------------------------------------------------------
 
-    def _refresh(self) -> None:
+    def _refresh(self, *_ignored) -> None:
+        selected = self._selected_name()
         rows = self._store.list_metadata()
         self._table.setRowCount(len(rows))
         today = date.today()
@@ -572,6 +582,18 @@ class MainWindow(QMainWindow):
                 self._table.setItem(r, c, item)
         self._refresh_tag_choices()
         self._apply_filter(self._search.text())
+        if selected:  # la ligne choisie reste choisie après un rechargement
+            for r in range(self._table.rowCount()):
+                item = self._table.item(r, 0)
+                if item is not None and item.text() == selected:
+                    self._table.selectRow(r)
+                    break
+
+    def changeEvent(self, event) -> None:  # noqa: N802 (nom imposé par Qt)
+        """Revenir sur la fenêtre recharge la liste : on voit tout de suite ce que Claude a créé entre-temps."""
+        if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            self._refresh()
+        super().changeEvent(event)
 
     def _refresh_tag_choices(self) -> None:
         current = self._tag_filter
@@ -924,13 +946,15 @@ class MainWindow(QMainWindow):
         answer = QMessageBox.question(
             self,
             "Vault : mode confiance",
-            "Pendant 1 heure, Claude pourra SANS te demander :\n"
-            "• lancer « vault exec » dans les projets enregistrés ;\n"
+            "Pendant 1 heure, plus aucune fenêtre d'accord : Claude pourra SANS te demander\n"
+            "• lancer des commandes avec tes secrets (vault exec, vault run) ;\n"
+            "• poser un secret sur GitHub (vault gh-secret) ;\n"
             "• enregistrer de nouveaux dossiers comme projets, avec les entrées de son choix ;\n"
             "• écrire un fichier .env avec les valeurs EN CLAIR dans un projet (il pourra alors le lire).\n\n"
-            "Restent soumis à approbation : « vault run », « vault gh-secret » et la copie.\n"
+            "Une seule exception : remplacer la valeur d'une entrée qui en a déjà une redemande toujours ton accord.\n"
             "Le dossier personnel et les racines de disque ne peuvent jamais être un projet.\n"
-            "Le mode s'arrête à la fin de l'heure ou au verrouillage.\n\nActiver ?",
+            "Pendant ce mode, Vault ne se verrouille pas tout seul après 5 min d'inactivité.\n"
+            "Il s'arrête à la fin de l'heure, au verrouillage manuel ou à la mise en veille.\n\nActiver ?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -939,7 +963,16 @@ class MainWindow(QMainWindow):
             return
         broker.enable_trust(TRUST_SECONDS)
         self._trust_timer.start(TRUST_SECONDS * 1000)
-        self.statusBar().showMessage("Mode confiance actif pendant 1 h (exec, export .env, ajout de projets).")
+        self.statusBar().showMessage("Mode confiance actif pendant 1 h : plus aucune fenêtre d'accord.")
+
+    def idle_limit(self) -> float:
+        """Inactivité tolérée avant le verrouillage automatique : suspendue (1 h) pendant le mode confiance.
+
+        Sans cela, le verrouillage au bout de 5 min d'inactivité effaçait le mode confiance en cours d'heure."""
+        broker = self._server.broker
+        if broker is not None and broker.trust_remaining() > 0:
+            return TRUST_SECONDS
+        return IDLE_LOCK_SECONDS
 
     def _trust_expired(self) -> None:
         self._set_trust_checked(False)
@@ -989,6 +1022,13 @@ def _approve_with_notice(window: QWidget, summary: str) -> str:
     return ask_approval(window, summary)
 
 
+def connect_server_signals(server: BrokerServer, window: "MainWindow", locker: AutoLocker) -> None:
+    """Ce que fait l'application quand une demande de la CLI est traitée ou qu'une commande tourne."""
+    server.handled.connect(locker.reset)
+    server.busy.connect(locker.reset)
+    server.handled.connect(window._refresh)  # Claude vient de créer ou remplir des entrées : la liste suit
+
+
 def main() -> int:
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("Vault")
@@ -1015,9 +1055,8 @@ def main() -> int:
 
     window = MainWindow(store, server)
     attach(server, store, window)
-    locker = AutoLocker(window.lock, window)
-    server.handled.connect(locker.reset)
-    server.busy.connect(locker.reset)
+    locker = AutoLocker(window.lock, window, idle_limit=window.idle_limit)
+    connect_server_signals(server, window, locker)
     app.installEventFilter(locker)
     session_filter = SessionLockFilter(lambda: QTimer.singleShot(0, window.lock))
     app.installNativeEventFilter(session_filter)

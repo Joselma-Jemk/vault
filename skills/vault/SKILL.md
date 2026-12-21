@@ -57,7 +57,16 @@ Une ligne qui n'est ni un commentaire ni une référence fait échouer la comman
 
 ## Commandes
 
-Lancer une commande avec tous les secrets d'un fichier de références, une seule approbation pour l'ensemble :
+Lancer une commande avec des secrets, une seule approbation pour l'ensemble. Trois façons de dire lesquels :
+
+```bash
+vault exec -s R2_KEY -s S3_SECRET=R2_SECRET -- python app.py   # par nom, ou VARIABLE=NOM : aucun fichier à créer
+vault exec --all -- python app.py                              # toutes les entrées renseignées du projet
+vault exec -c 'cd sous && python a.py && python b.py' --all    # ligne de shell (&&, tubes, variables), bash de Git
+```
+
+`-c` utilise bash de Git pour Windows (sinon PowerShell ; `--with bash|powershell|cmd` pour choisir). Sans `-c`, la
+commande est lancée directement, sans shell. Avec un fichier de références :
 
 ```bash
 vault exec -- python app.py
@@ -82,6 +91,19 @@ Déclarer une clé qui manque encore, pour que le code la référence :
 vault declare OPENAI_KEY STRIPE_KEY
 ```
 
+Créer une entrée **et lui donner une valeur** toi-même, sans que la valeur revienne dans ta sortie :
+
+```bash
+vault set JWT_SECRET --generate --length 48     # valeur aléatoire sûre
+echo -n "$VALEUR" | vault set API_KEY --stdin   # une valeur que tu as toi-même (préfère --stdin à --value)
+vault set DB_PASSWORD -- python gen_password.py # la sortie du script devient la valeur
+```
+
+Créer une entrée ou renseigner une entrée en attente ne demande rien à l'utilisateur. Remplacer une valeur qui existe
+déjà demande `--overwrite` ET sa confirmation, même en mode confiance : ne le fais que si c'est voulu. Le script de
+`vault set -- …` tourne sans aucun secret du coffre ; seul son nom de programme est noté dans le journal, mais ne
+mets pas de secret en argument quand même.
+
 Enregistrer le dossier courant comme projet (`--all` pour tout le coffre, sinon les noms), puis écrire un `.env` :
 
 ```bash
@@ -96,10 +118,12 @@ fichier existant sans `--overwrite`). Les valeurs ne reviennent pas dans ta sort
 l'outil qui en a besoin. Vérifie qu'il est dans `.gitignore` (Vault avertit sinon) et ne le versionne jamais. Les entrées
 en attente sont refusées. Une fenêtre demande l'accord de l'utilisateur, sauf en mode confiance.
 
-L'utilisateur peut activer un **mode confiance** d'une heure dans l'interface : `vault exec`, `vault export-env` et
-`vault project-add` tournent alors sans demande. Tu ne peux pas l'activer, et il ne couvre ni `vault run`, ni
-`vault gh-secret`. Le dossier personnel et les racines de disque ne peuvent jamais être un projet. Ne te base jamais sur
-ce mode pour contourner un refus : si une commande est refusée, dis-le à l'utilisateur.
+L'utilisateur peut activer un **mode confiance** d'une heure dans l'interface : plus aucune fenêtre d'accord pour
+`vault exec`, `vault run`, `vault gh-secret`, `vault export-env` et `vault project-add`. Pendant ce mode, Vault ne se
+verrouille pas tout seul après 5 min d'inactivité. Tu ne peux pas l'activer. Seule exception : remplacer une valeur
+existante (`vault set --overwrite`) redemande toujours son accord. Le dossier personnel et les racines de disque ne
+peuvent jamais être un projet. Ne te base jamais sur ce mode pour contourner un refus : si une commande est refusée,
+dis-le à l'utilisateur.
 
 Une entrée déclarée est **en attente** : son nom existe, sa valeur non. Elle ne contient aucun secret, donc tu peux la
 déclarer sans demander. Ensuite :
@@ -125,8 +149,10 @@ vault gui
 
 - **Vault doit être ouvert et déverrouillé.** Sinon la commande échoue avec « l'application Vault n'est pas ouverte
   ou le coffre est verrouillé ». Dis à l'utilisateur d'ouvrir Vault et de le déverrouiller.
-- **Mode confiance.** Voir plus haut : une heure, activé seulement par l'utilisateur, il ne couvre pas `vault run`
-  ni `vault gh-secret`.
+- **Mode confiance.** Voir plus haut : une heure, activé seulement par l'utilisateur, plus aucune fenêtre (sauf
+  remplacer une valeur existante).
+- **La fenêtre de Vault se met à jour toute seule** quand tu crées ou remplis des entrées (bouton « Rafraîchir » et F5
+  si besoin) : l'utilisateur n'a pas à la fermer et la rouvrir.
 - **Chaque utilisation demande l'accord de l'utilisateur**, sauf en mode confiance. Une fenêtre affiche le projet, la commande exacte et la
   liste « variable ← entrée » (sans valeurs). Si elle est refusée, la réponse est « Refusé par l'utilisateur » :
   n'insiste pas et ne réessaie pas en boucle. Après 5 refus d'affilée, Vault cesse d'afficher les demandes pendant 2 minutes.
